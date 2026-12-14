@@ -1,0 +1,13 @@
+states=8
+positions=1048577
+views_bytes=1024
+state_bytes=1342177280
+frame_bytes=1179648
+parts=32768
+credit_bytes=2684354560
+connect_ms=5000
+hello_ms=5000
+grant_ms=5000
+frame_ms=5000
+ack_ms=20000
+idle_ms=5000

@@ -1,0 +1,7 @@
+/_out/
+/router/target/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+._*

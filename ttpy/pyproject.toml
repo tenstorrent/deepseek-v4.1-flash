@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ttpy"
+version = "0.1.0"
+description = "Tenstorrent kernel compiler in Python (standard library only): the kernel DSL compiler (ttpy.dsl, C++ on src/dsl/hal.h) and the SFPU program compiler (ttpy.sfpu)"
+requires-python = ">=3.10"
+dependencies = []
+license = { text = "Apache-2.0" }
+
+[tool.setuptools.packages.find]
+include = ["ttpy*"]
+
+[tool.setuptools.package-data]
+# DSL library modules: DSL source (parsed, never executed), not Python modules
+"ttpy.dsl" = ["lib/*.py"]

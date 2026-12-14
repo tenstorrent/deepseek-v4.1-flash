@@ -1,0 +1,1499 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Dst rows row..row+3 plus rows row+distance..: a second MVMUL accumulation chain folded into the first.
+@sfpu(templates=('row', 'distance'))
+def sfpu_fold_chain_body():
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    c = sfpload(row + distance)
+    d = sfpload(row + distance + 2)
+    a = sfpadd(a, c)
+    b = sfpadd(b, d)
+    sfpstore(a, row)
+    sfpstore(b, row + 2)
+
+# Dst rows row..row+3 plus three further MVMUL accumulation chains `distance` apart, folded into the first as
+# (c0 + c2) + (c1 + c3).
+@sfpu(templates=('row', 'distance'))
+def sfpu_fold_chains4_body():
+    a = sfpadd(sfpadd(sfpload(row), sfpload(row + 2 * distance)),
+               sfpadd(sfpload(row + distance), sfpload(row + 3 * distance)))
+    b = sfpadd(sfpadd(sfpload(row + 2), sfpload(row + 2 * distance + 2)),
+               sfpadd(sfpload(row + distance + 2), sfpload(row + 3 * distance + 2)))
+    sfpstore(a, row)
+    sfpstore(b, row + 2)
+
+@sfpu(bits=('scale_bits',), outputs={'acc0': 4, 'acc1': 5})
+def sfpu_moe_reduce_first_body(scale_bits):
+    a = sfpload(0, fmt='bf16')
+    b = sfpload(2, fmt='bf16')
+    scale = sfploadi(scale_bits)
+    acc0 = sfpmul(a, scale)
+    acc1 = sfpmul(b, scale)
+    return acc0, acc1
+
+@sfpu(bits=('scale_bits',), inputs={'acc0': 4, 'acc1': 5},
+      outputs={'out0': 4, 'out1': 5})
+def sfpu_moe_reduce_next_body(scale_bits, acc0, acc1):
+    a = sfpload(0, fmt='bf16')
+    b = sfpload(2, fmt='bf16')
+    scale = sfploadi(scale_bits)
+    out0 = sfpmad(a, scale, acc0)
+    out1 = sfpmad(b, scale, acc1)
+    return out0, out1
+
+@sfpu(inputs={'acc0': 4, 'acc1': 5})
+def sfpu_moe_reduce_store_body(acc0, acc1):
+    sfpstore(acc0, 0)
+    sfpstore(acc1, 2)
+
+# A user's 4 expert weights in rank order, for sfpu_combine_body.
+@sfpu(bits=('w0_bits', 'w1_bits', 'w2_bits', 'w3_bits'), outputs={'w0': 4, 'w1': 5, 'w2': 6, 'w3': 7})
+def sfpu_combine_weights(w0_bits, w1_bits, w2_bits, w3_bits):
+    w0 = sfploadi(w0_bits)
+    w1 = sfploadi(w1_bits)
+    w2 = sfploadi(w2_bits)
+    w3 = sfploadi(w3_bits)
+    return w0, w1, w2, w3
+
+# One 64-value block of a user's 4 expert outputs, rank k's at Dst row k * `rank` (bf16 moved from SrcA to FP32 Dst
+# datums), weighted and added in rank order as sfpu_moe_reduce_first_body and sfpu_moe_reduce_next_body do, stored at
+# row `out`.
+@sfpu(templates=('rank', 'out'), inputs={'w0': 4, 'w1': 5, 'w2': 6, 'w3': 7}, preserve=(4, 5, 6, 7))
+def sfpu_combine_body(w0, w1, w2, w3):
+    a = sfpmul(sfpload(0), w0)
+    a = sfpmad(sfpload(rank), w1, a)
+    a = sfpmad(sfpload(2 * rank), w2, a)
+    a = sfpmad(sfpload(3 * rank), w3, a)
+    sfpstore(a, out)
+    b = sfpmul(sfpload(2), w0)
+    b = sfpmad(sfpload(rank + 2), w1, b)
+    b = sfpmad(sfpload(2 * rank + 2), w2, b)
+    b = sfpmad(sfpload(3 * rank + 2), w3, b)
+    sfpstore(b, out + 2)
+
+# A user's 6 expert weights in rank order, for sfpu_combine7_body.
+@sfpu(bits=('w0_bits', 'w1_bits', 'w2_bits', 'w3_bits', 'w4_bits', 'w5_bits'),
+      outputs={'w0': 2, 'w1': 3, 'w2': 4, 'w3': 5, 'w4': 6, 'w5': 7})
+def sfpu_combine6_weights(w0_bits, w1_bits, w2_bits, w3_bits, w4_bits, w5_bits):
+    w0 = sfploadi(w0_bits)
+    w1 = sfploadi(w1_bits)
+    w2 = sfploadi(w2_bits)
+    w3 = sfploadi(w3_bits)
+    w4 = sfploadi(w4_bits)
+    w5 = sfploadi(w5_bits)
+    return w0, w1, w2, w3, w4, w5
+
+# Two Dst rows from `row` of a user's shared expert output and its 6 expert outputs, rank k's `rank` * (k + 1)
+# rows on (bf16 moved from SrcA to FP32 Dst datums): the experts' weighted and added in rank order as
+# sfpu_combine_body does, then the shared expert's added, stored at row `out`.
+@sfpu(templates=('row', 'rank', 'out'), inputs={'w0': 2, 'w1': 3, 'w2': 4, 'w3': 5, 'w4': 6, 'w5': 7},
+      preserve=(2, 3, 4, 5, 6, 7))
+def sfpu_combine7_body(w0, w1, w2, w3, w4, w5):
+    a = sfpmul(sfpload(row + rank), w0)
+    a = sfpmad(sfpload(row + 2 * rank), w1, a)
+    a = sfpmad(sfpload(row + 3 * rank), w2, a)
+    a = sfpmad(sfpload(row + 4 * rank), w3, a)
+    a = sfpmad(sfpload(row + 5 * rank), w4, a)
+    a = sfpmad(sfpload(row + 6 * rank), w5, a)
+    a = sfpadd(a, sfpload(row))
+    sfpstore(a, out)
+
+# Four Dst rows from `row` of a row's 6 xslice partials (the fast track, dsv41_bench_fw.cpp), rank k's `rank` * k rows
+# on, FP32: weighted and added in rank order as sfpu_combine7_body does, over rank 0's.
+@sfpu(templates=('row', 'rank'), inputs={'w0': 2, 'w1': 3, 'w2': 4, 'w3': 5, 'w4': 6, 'w5': 7},
+      preserve=(2, 3, 4, 5, 6, 7))
+def sfpu_dsv41_xslice_sum_body(w0, w1, w2, w3, w4, w5):
+    a = sfpmul(sfpload(row), w0)
+    a = sfpmad(sfpload(row + rank), w1, a)
+    a = sfpmad(sfpload(row + 2 * rank), w2, a)
+    a = sfpmad(sfpload(row + 3 * rank), w3, a)
+    a = sfpmad(sfpload(row + 4 * rank), w4, a)
+    a = sfpmad(sfpload(row + 5 * rank), w5, a)
+    sfpstore(a, row)
+
+# sfpu_combine7_body for no expert output (the fast track's unrouted launch): the shared expert's added to zero, as
+# it is added to the ranks' sum.
+@sfpu(templates=('row', 'out'))
+def sfpu_combine1_body():
+    a = sfpadd(ZERO, sfpload(row))
+    sfpstore(a, out)
+
+# A user's 3 expert weights in rank order, for sfpu_combine4_body: a drafter's stage's ranks.
+@sfpu(bits=('w0_bits', 'w1_bits', 'w2_bits'), outputs={'w0': 2, 'w1': 3, 'w2': 4})
+def sfpu_combine3_weights(w0_bits, w1_bits, w2_bits):
+    w0 = sfploadi(w0_bits)
+    w1 = sfploadi(w1_bits)
+    w2 = sfploadi(w2_bits)
+    return w0, w1, w2
+
+# sfpu_combine7_body for 3 expert outputs: a row of a drafter's stage.
+@sfpu(templates=('row', 'rank', 'out'), inputs={'w0': 2, 'w1': 3, 'w2': 4}, preserve=(2, 3, 4))
+def sfpu_combine4_body(w0, w1, w2):
+    a = sfpmul(sfpload(row + rank), w0)
+    a = sfpmad(sfpload(row + 2 * rank), w1, a)
+    a = sfpmad(sfpload(row + 3 * rank), w2, a)
+    a = sfpadd(a, sfpload(row))
+    sfpstore(a, out)
+
+@sfpu(bits=('scale_bits',), outputs={'scale': 6})
+def sfpu_scale_weight_setup(scale_bits):
+    scale = sfploadi(scale_bits)
+    return scale
+
+@sfpu(replay=True, inputs={'scale': 6}, preserve=(6,))
+def sfpu_scale_weight_body(scale):
+    a = sfpload(0)
+    b = sfpload(2)
+    # Inputs and weights occupy the lower and upper halves of FP32 Dst.
+    c = sfpload(256)
+    d = sfpload(258)
+    a = sfpmul(a, scale)
+    b = sfpmul(b, scale)
+    a = sfpmul(a, c)
+    b = sfpmul(b, d)
+    sfpstore(a, 0)
+    sfpstore(b, 2, addrmod=1) # advance Dst RWC by four rows
+
+@sfpu(outputs={'e': 4, 'f': 5, 'g': 6, 'h': 7})
+def sfpu_rope_coefficients_body():
+    e = sfpload(256)
+    f = sfpload(258)
+    g = sfpload(260)
+    h = sfpload(262)
+    return e, f, g, h
+
+@sfpu(inputs={'e': 4, 'f': 5, 'g': 6, 'h': 7}, preserve=(4, 5, 6, 7))
+def sfpu_rope_body(e, f, g, h):
+    a = sfpload(0)
+    b = sfpload(2)
+    c = sfpload(256)
+    d = sfpload(258)
+    a = sfpmul(a, e)
+    b = sfpmul(b, f)
+    a = sfpmad(c, g, a)
+    b = sfpmad(d, h, b)
+    sfpstore(a, 0)
+    sfpstore(b, 2, addrmod=1)
+
+@sfpu(outputs={'acc0': 4, 'acc1': 5})
+def sfpu_squares_zero_body():
+    acc0 = ZERO
+    acc1 = ZERO
+    return acc0, acc1
+
+@sfpu(replay=True, inputs={'acc0': 4, 'acc1': 5}, outputs={'out0': 4, 'out1': 5})
+def sfpu_squares_body(acc0, acc1):
+    a = sfpload(0)
+    b = sfpload(2, addrmod=1)
+    out0 = sfpmad(a, a, acc0)
+    out1 = sfpmad(b, b, acc1)
+    return out0, out1
+
+@sfpu(inputs={'acc0': 4, 'acc1': 5, 'test': 6}, outputs={'out0': 4, 'out1': 5})
+def sfpu_squares_tail_body(acc0, acc1, test):
+    a = sfpload(0)
+    b = sfpload(2, addrmod=1)
+    with sfpiadd(test, 0, cc='gte0'):
+        a = ZERO
+        b = ZERO
+    out0 = sfpmad(a, a, acc0)
+    out1 = sfpmad(b, b, acc1)
+    return out0, out1
+
+@sfpu(outputs={'v0': 6, 'v1': 7})
+def sfpu_attention_load_value_body():
+    v0 = sfpload(32)
+    v1 = sfpload(34)
+    return v0, v1
+
+@sfpu(bits=('scale_bits',), outputs={'scale': 0})
+def sfpu_attention_scale_body(scale_bits):
+    scale = sfploadi(scale_bits)
+    return scale
+
+@sfpu(replay=True, inputs={'scale': 0, 'v0': 6, 'v1': 7}, preserve=(6, 7))
+def sfpu_attention_accumulate_body(scale, v0, v1):
+    # AddrMod1 advances Dst RWC by four rows; the caller resets it after its final head.
+    a = sfpload(0)
+    b = sfpload(2)
+    a = sfpmad(v0, scale, a)
+    b = sfpmad(v1, scale, b)
+    sfpstore(a, 0)
+    sfpstore(b, 2, addrmod=1)
+
+@sfpu(offsets=('key',), outputs={'k0': 6, 'k1': 7})
+def sfpu_attention_load_key_body(key):
+    # Each half reloads the key because the transpose clobbers all eight LRegs.
+    k0 = sfpload(key)
+    k1 = sfpload(key + 2)
+    return k0, k1
+
+@sfpu(templates=('query',), inputs={'k0': 6, 'k1': 7}, outputs={'sum': 4})
+def sfpu_attention_partial_sum_body(k0, k1):
+    q0 = sfpload(query, fmt='bf16')
+    q1 = sfpload(query + 2, fmt='bf16')
+    a = sfpmul(q0, k0)
+    q0 = sfpload(query + 4, fmt='bf16')
+    a = sfpmad(q1, k1, a)
+    b = sfpmul(q0, k0)
+    q1 = sfpload(query + 6, fmt='bf16')
+    b = sfpmad(q1, k1, b)
+    q0 = sfpload(query + 16, fmt='bf16')
+    q1 = sfpload(query + 18, fmt='bf16')
+    c = sfpmul(q0, k0)
+    q0 = sfpload(query + 20, fmt='bf16')
+    c = sfpmad(q1, k1, c)
+    d = sfpmul(q0, k0)
+    q1 = sfpload(query + 22, fmt='bf16')
+    d = sfpmad(q1, k1, d)
+    sum = attention_transpose_sum(a, b, c, d)
+    return sum
+
+@sfpu_helper()
+def attention_transpose_sum(a, b, c, d):
+    a, b, c, d = sfptransp(a, b, c, d)
+    ab = sfpadd(b, a)
+    cd = sfpadd(d, c)
+    sum = sfpadd(cd, ab)
+    return sum
+
+@sfpu(templates=('query',), inputs={'k0': 6, 'k1': 7}, outputs={'sum': 4})
+def sfpu_attention_partial_sum_pair_body(k0, k1):
+    q0 = sfpload(query, fmt='bf16')
+    q1 = sfpload(query + 2, fmt='bf16')
+    a = sfpmul(q0, k0)
+    q0 = sfpload(query + 4, fmt='bf16')
+    a = sfpmad(q1, k1, a)
+    b = sfpmul(q0, k0)
+    q1 = sfpload(query + 6, fmt='bf16')
+    b = sfpmad(q1, k1, b)
+    # Duplicate heads, not reduction terms; retain the original tree in each subvector.
+    sum = attention_transpose_sum(a, b, a, b)
+    return sum
+
+@sfpu(offsets=('row',), inputs={'even': 5, 'odd': 4}, outputs={'even': 5, 'odd': 4})
+def sfpu_attention_store_scores_body(row, even, odd):
+    odd = sfpmuli(odd, 0x3E00) # 1/sqrt(64)
+    even = sfpmuli(even, 0x3E00)
+    sfpstore(even, row)
+    sfpstore(odd, row + 2)
+    return even, odd
+
+@sfpu(templates=('offset',), bits=('scale_bits',))
+def sfpu_attention_normalize_body(scale_bits):
+    scale = sfploadi(scale_bits)
+    a = sfpload(offset)
+    b = sfpload(offset + 2)
+    a = sfpmul(a, scale)
+    b = sfpmul(b, scale)
+    sfpstore(a, offset)
+    sfpstore(b, offset + 2)
+
+# Sum each eight-lane subvector in the original rotate/add order.
+@sfpu_helper()
+def reduce_subvec_sum(x):
+    t = sfpshft2(x, mode='rotate')
+    x = sfpadd(t, x)
+    t = sfpshft2(x, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    x = sfpadd(t, x)
+    t = sfpshft2(x, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    t = sfpshft2(t, mode='rotate')
+    x = sfpadd(t, x)
+    return x
+
+@sfpu(offsets=('row',), inputs={'sum': 4})
+def sfpu_attention_store_four_scores_body(sum, row):
+    sum = reduce_subvec_sum(sum)
+    sum = sfpmuli(sum, 0x3E00) # 1/sqrt(64)
+    sfpstore(sum, row)
+
+# The total of sfpu_squares_body's two accumulators.
+@sfpu_helper()
+def squares_total(acc0, acc1):
+    x = sfpadd(acc1, acc0)
+    # Replicate then transpose to expose each eight-lane row in a separate vector.
+    a, b, c, d = sfptransp(x, x, x, x)
+    x = sfpadd(b, a)
+    x = sfpadd(c, x)
+    x = sfpadd(d, x)
+    x = reduce_subvec_sum(x)
+    return x
+
+@sfpu(inputs={'acc0': 4, 'acc1': 5})
+def sfpu_squares_reduce_body(acc0, acc1):
+    setrwc(dst=0)
+    x = squares_total(acc0, acc1)
+    sfpstore(x, 0)
+
+# squares_total at Dst row `row`, with RWC back at row 0.
+@sfpu(templates=('row',), inputs={'acc0': 4, 'acc1': 5})
+def sfpu_squares_total_body(acc0, acc1):
+    setrwc(dst=0)
+    x = squares_total(acc0, acc1)
+    sfpstore(x, row)
+
+# One 64-value block of a norm shard's residual (Dst rows `row`..) plus the TP group's 8 partials `distance` rows apart
+# after it, added in chip order and stored in place, its squares accumulated as sfpu_squares_body accumulates them.
+# SFPADD rounds FP32 to nearest even and flushes denormals as the packer's L1 accumulation does. AddrMod 1 on the last
+# store advances RWC to the next block.
+@sfpu(templates=('row', 'distance'), inputs={'acc0': 4, 'acc1': 5}, outputs={'out0': 4, 'out1': 5})
+def sfpu_norm_residual_body(acc0, acc1):
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    a = sfpadd(a, sfpload(row + distance))
+    b = sfpadd(b, sfpload(row + distance + 2))
+    a = sfpadd(a, sfpload(row + 2 * distance))
+    b = sfpadd(b, sfpload(row + 2 * distance + 2))
+    a = sfpadd(a, sfpload(row + 3 * distance))
+    b = sfpadd(b, sfpload(row + 3 * distance + 2))
+    a = sfpadd(a, sfpload(row + 4 * distance))
+    b = sfpadd(b, sfpload(row + 4 * distance + 2))
+    a = sfpadd(a, sfpload(row + 5 * distance))
+    b = sfpadd(b, sfpload(row + 5 * distance + 2))
+    a = sfpadd(a, sfpload(row + 6 * distance))
+    b = sfpadd(b, sfpload(row + 6 * distance + 2))
+    a = sfpadd(a, sfpload(row + 7 * distance))
+    b = sfpadd(b, sfpload(row + 7 * distance + 2))
+    a = sfpadd(a, sfpload(row + 8 * distance))
+    b = sfpadd(b, sfpload(row + 8 * distance + 2))
+    sfpstore(a, row)
+    sfpstore(b, row + 2, addrmod=1)
+    out0 = sfpmad(a, a, acc0)
+    out1 = sfpmad(b, b, acc1)
+    return out0, out1
+
+# The squares of one 64-value block at Dst row `row`, as sfpu_norm_residual_body accumulates them, for a residual
+# with no partials. AddrMod 1 advances RWC to the next block.
+@sfpu(templates=('row',), inputs={'acc0': 4, 'acc1': 5}, outputs={'out0': 4, 'out1': 5})
+def sfpu_norm_squares_body(acc0, acc1):
+    a = sfpload(row)
+    b = sfpload(row + 2, addrmod=1)
+    out0 = sfpmad(a, a, acc0)
+    out1 = sfpmad(b, b, acc1)
+    return out0, out1
+
+@sfpu(bits=('scale0_bits', 'scale1_bits'), outputs={'s0': 6, 's1': 7})
+def sfpu_norm_scales_setup(scale0_bits, scale1_bits):
+    s0 = sfploadi(scale0_bits)
+    s1 = sfploadi(scale1_bits)
+    return s0, s1
+
+# One block of both users of a norm shard (Dst rows 0.. and `user1`..) times their scales and the weights at row
+# `weights`, stored `out` rows after each, as sfpu_scale_weight_body multiplies. AddrMod 1 on the last store advances RWC
+# to the next block.
+@sfpu(templates=('user1', 'weights', 'out'), inputs={'s0': 6, 's1': 7}, preserve=(6, 7))
+def sfpu_norm_scale_body(s0, s1):
+    c = sfpload(weights)
+    d = sfpload(weights + 2)
+    a = sfpmul(sfpload(0), s0)
+    b = sfpmul(sfpload(2), s0)
+    a = sfpmul(a, c)
+    b = sfpmul(b, d)
+    sfpstore(a, out)
+    sfpstore(b, out + 2)
+    a = sfpmul(sfpload(user1), s1)
+    b = sfpmul(sfpload(user1 + 2), s1)
+    a = sfpmul(a, c)
+    b = sfpmul(b, d)
+    sfpstore(a, user1 + out)
+    sfpstore(b, user1 + out + 2, addrmod=1)
+
+@sfpu_helper()
+def rotate_pair(x, y):
+    a = sfpshft2(x, mode='rotate')
+    b = sfpshft2(y, mode='rotate')
+    return a, b
+
+@sfpu_helper()
+def reduce_subvec_sum_pair(x, y):
+    a, b = rotate_pair(x, y)
+    x = sfpadd(a, x)
+    y = sfpadd(b, y)
+    a, b = rotate_pair(x, y)
+    a, b = rotate_pair(a, b)
+    x = sfpadd(a, x)
+    y = sfpadd(b, y)
+    a, b = rotate_pair(x, y)
+    a, b = rotate_pair(a, b)
+    a, b = rotate_pair(a, b)
+    a, b = rotate_pair(a, b)
+    x = sfpadd(a, x)
+    y = sfpadd(b, y)
+    return x, y
+
+@sfpu(inputs={'x': 4, 'y': 5}, outputs={'x': 4, 'y': 5})
+def sfpu_reduce_subvec_sum_pair_body(x, y):
+    x, y = reduce_subvec_sum_pair(x, y)
+    return x, y
+
+@sfpu()
+def sfpu_attention_zero_body():
+    sfpstore(ZERO, 0)
+    sfpstore(ZERO, 2)
+    sfpstore(ZERO, 4)
+    sfpstore(ZERO, 6)
+    sfpstore(ZERO, 8)
+    sfpstore(ZERO, 10)
+    sfpstore(ZERO, 12)
+    sfpstore(ZERO, 14)
+    sfpstore(ZERO, 16)
+    sfpstore(ZERO, 18)
+    sfpstore(ZERO, 20)
+    sfpstore(ZERO, 22)
+    sfpstore(ZERO, 24)
+    sfpstore(ZERO, 26)
+    sfpstore(ZERO, 28)
+    sfpstore(ZERO, 30)
+
+# Nonpositive x. The integer predicate preserves the existing cutoff at x <= -20.
+# Entry contracts declare which broadcasts are available in constant registers.
+@sfpu_helper()
+def exp_negative(x):
+    result = ZERO
+    test = sfpadd(x, sfploadi(0x41A00000))
+    with sfpiadd(test, -1, cc='gte0'):
+        z = sfpmul(x, sfploadi(0x3FB8AA3B))
+        magic = sfploadi(0x4B400000)
+        rounded = sfpadd(z, magic)
+        n = sfpadd(rounded, magic, negate_b=True)
+        r = sfpadd(x, sfpmul(n, sfploadi(0x3F317218)), negate_b=True)
+        r2 = sfpmul(r, r)
+        p = sfpadd(r, sfploadi(0x3f800000))
+        p = sfpmad(r2, sfploadi(0x3F000000), p) # r^2 / 2
+        r3 = sfpmul(r, r2)
+        r4 = sfpmul(r2, r2)
+        p = sfpmad(r3, sfploadi(0x3E2AAAAB), p) # r^3 / 6
+        r5 = sfpmul(r, r4)
+        p = sfpmad(r4, sfploadi(0x3D2AAAAB), p) # r^4 / 24
+        p = sfpmad(r5, sfploadi(0x3C088889), p) # r^5 / 120
+        exponent = sfpiadd(rounded, 127)
+        scale = sfpsetexp(ZERO, exponent)
+        result = sfpmul(scale, p)
+    return result
+
+@sfpu(templates=('score_off',), offsets=('maximum_row', 'row'), addrmods=('addrmod',),
+      constants={11: 0x3E2AAAAB, 12: 0x3D2AAAAB, 13: 0x3FB8AA3B, 14: 0x3F317218}, outputs={'result': 7})
+def sfpu_attention_exp_half(maximum_row, row):
+    maximum_off = sub32(add32(maximum_row, score_off), row)
+    score = sfpload(score_off)
+    maximum = sfpload(maximum_off)
+    result = exp_negative(sfpadd(score, maximum, negate_b=True))
+    sfpstore(result, score_off, addrmod=addrmod)
+    return result
+
+# exp(-|z|) and 1 / (1 + exp(-|z|)): sigmoid(z) is the second for z >= 0, their product for z < 0.
+@sfpu_helper()
+def sigmoid_parts(z):
+    e = exp_negative(sfpsetsgn(z, sign=1))
+    denominator = sfpadd(e, sfploadi(0x3f800000))
+    r = sfprecip(denominator)
+    correction = sfpmad(denominator, r, sfploadi(0x40000000), negate_product=True)
+    r = sfpmul(r, correction)
+    return e, r
+
+@sfpu(templates=('offset',), constants={11: 0x40E00000, 12: 0xC0E00000, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_swiglu_body():
+    x = sfpmin(sfpload(16 + offset, fmt='bf16'), sfploadi(0x40E00000))
+    e, r = sigmoid_parts(sfpmul(x, sfploadi(0x3FD9DB23)))
+    x = sfpmin(sfpload(16 + offset, fmt='bf16'), sfploadi(0x40E00000))
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, r)
+    up = sfpmin(sfpload(offset, fmt='bf16'), sfploadi(0x40E00000))
+    up = sfpmax(up, sfploadi(0xC0E00000))
+    up = sfpadd(up, sfploadi(0x3F800000))
+    result = sfpmul(x, r)
+    result = sfpmul(result, up)
+    sfpstore(sfpround(result, fmt='bf16', rounding='nearest'), offset, fmt='bf16')
+
+# Four Dst rows' scales (a norm's inverse RMS of each row's token, dsv41_fw.cpp; bits s0 to s3), row i's in every lane
+# of its row.
+@sfpu(bits=('s0', 's1', 's2', 's3'), outputs={'s': 7})
+def sfpu_dsv41_row_scales(s0, s1, s2, s3):
+    a = sfploadi(s0)
+    b = sfploadi(s1)
+    c = sfploadi(s2)
+    d = sfploadi(s3)
+    a, b, c, d = sfptransp(a, b, c, d)
+    s = sfpadd(a, ZERO)
+    return s
+
+# DeepSeek V4's routed experts (dsv41_fw.cpp): silu(min(s gate, 10)) * clamp(s up, -10, 10), gate in Dst rows 16.. and
+# up in rows 0.., s their rows' scales (sfpu_dsv41_row_scales), the result over up as bf16.
+@sfpu(templates=('offset',), inputs={'s': 7}, preserve=(7,),
+      constants={11: 0x41200000, 12: 0xC1200000, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_dsv41_swiglu_body(s):
+    e, r = sigmoid_parts(sfpmin(sfpmul(sfpload(16 + offset, fmt='bf16'), s), sfploadi(0x41200000)))
+    x = sfpmin(sfpmul(sfpload(16 + offset, fmt='bf16'), s), sfploadi(0x41200000))
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, r)
+    up = sfpmin(sfpmul(sfpload(offset, fmt='bf16'), s), sfploadi(0x41200000))
+    up = sfpmax(up, sfploadi(0xC1200000))
+    result = sfpmul(x, r)
+    result = sfpmul(result, up)
+    sfpstore(sfpround(result, fmt='bf16', rounding='nearest'), offset, fmt='bf16')
+
+# DeepSeek V4's shared expert (dsv41_fw.cpp): 4 rows' gate and up, FP32 in TT_DSV41_SHARED_TILE_ROWS' 4 tiles (Dst
+# rows 0, 128, 256 and 384 on), times the rows' scales (sfpu_dsv41_row_scales'), in place.
+@sfpu(bits=('s0', 's1', 's2', 's3'))
+def sfpu_dsv41_shared_scale(s0, s1, s2, s3):
+    a = sfploadi(s0)
+    b = sfploadi(s1)
+    c = sfploadi(s2)
+    d = sfploadi(s3)
+    a, b, c, d = sfptransp(a, b, c, d)
+    sfpstore(sfpmul(sfpload(0), a), 0)
+    sfpstore(sfpmul(sfpload(2), a), 2)
+    sfpstore(sfpmul(sfpload(128), a), 128)
+    sfpstore(sfpmul(sfpload(130), a), 130)
+    sfpstore(sfpmul(sfpload(256), a), 256)
+    sfpstore(sfpmul(sfpload(258), a), 258)
+    sfpstore(sfpmul(sfpload(384), a), 384)
+    sfpstore(sfpmul(sfpload(386), a), 386)
+
+# Next prefill's routed experts (npf_fw.cpp): 4 rows' hidden values after their SwiGLU, FP32 over the gate's two tiles
+# (Dst rows 0 and 128 on), times the rows' routing weights, in place.
+@sfpu(bits=('w0', 'w1', 'w2', 'w3'))
+def sfpu_npf_weigh(w0, w1, w2, w3):
+    a = sfploadi(w0)
+    b = sfploadi(w1)
+    c = sfploadi(w2)
+    d = sfploadi(w3)
+    a, b, c, d = sfptransp(a, b, c, d)
+    sfpstore(sfpmul(sfpload(0), a), 0)
+    sfpstore(sfpmul(sfpload(2), a), 2)
+    sfpstore(sfpmul(sfpload(128), a), 128)
+    sfpstore(sfpmul(sfpload(130), a), 130)
+
+# DeepSeek V4's shared expert (dsv41_fw.cpp): the routed experts' SwiGLU of FP32 gate and up, gate in Dst row 0 and up
+# 256 rows on (TT_DSV41_SHARED_TILE_ROWS' tiles 0 and 2), the result over the gate in FP32.
+@sfpu(constants={11: 0x41200000, 12: 0xC1200000, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_dsv41_shared_swiglu():
+    e, r = sigmoid_parts(sfpmin(sfpload(0), sfploadi(0x41200000)))
+    x = sfpmin(sfpload(0), sfploadi(0x41200000))
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, r)
+    up = sfpmin(sfpload(256), sfploadi(0x41200000))
+    up = sfpmax(up, sfploadi(0xC1200000))
+    sfpstore(sfpmul(sfpmul(x, r), up), 0)
+
+# EP32 RoPE (ep32_fw.cpp) for 4 tokens: x and y in Dst rows 0 and 2 (their even and odd columns), the cosines and sines
+# a block of 16 tokens on, in rows 16 and 18; x and y rotate in place, in FP32, or rounded to bf16 by the _round variant, and the last store
+# advances Dst to the next 4 tokens.
+@sfpu_helper()
+def ep32_rope(x, y, c, s):
+    rx = sfpmad(y, s, sfpmul(x, c), negate_product=True)
+    ry = sfpmad(x, s, sfpmul(y, c))
+    return rx, ry
+
+@sfpu()
+def sfpu_ep32_rope_body():
+    rx, ry = ep32_rope(sfpload(0), sfpload(2), sfpload(16), sfpload(18))
+    sfpstore(rx, 0)
+    sfpstore(ry, 2, addrmod=1)
+
+# DeepSeek V4's q RoPE (dsv41_fw.cpp shared_rope): 4 rows' even and odd columns in Dst rows 0 and 2, their cosines
+# and sines 256 rows on, rotated in place in FP32; the last store advances Dst to the next 4 rows.
+@sfpu()
+def sfpu_dsv41_rope_body():
+    rx, ry = ep32_rope(sfpload(0), sfpload(2), sfpload(256), sfpload(258))
+    sfpstore(rx, 0)
+    sfpstore(ry, 2, addrmod=1)
+
+@sfpu()
+def sfpu_ep32_rope_round_body():
+    rx, ry = ep32_rope(sfpload(0), sfpload(2), sfpload(16), sfpload(18))
+    sfpstore(sfpround(rx, fmt='bf16', rounding='nearest'), 0)
+    sfpstore(sfpround(ry, fmt='bf16', rounding='nearest'), 2, addrmod=1)
+
+# EP32 attention (ep32_fw.cpp). A block's scores: its four MVMUL chains at Dst rows row, row + 64 (q's high part) and
+# row + 192, row + 256 (its low part), summed and scaled by 1/sqrt(64), back in chain 0's rows and in `s` for the
+# running maxima in LRegs 5 and 6.
+@sfpu_helper()
+def attn_fold_chains(high0, high1, low0, low1):
+    high = sfpadd(high0, high1)
+    return sfpmuli(sfpadd(high, sfpadd(low0, low1)), 0x3E00)
+
+@sfpu(templates=('row',), outputs={'s': 4}, preserve=(5, 6))
+def sfpu_ep32_attn_fold():
+    s = attn_fold_chains(sfpload(row), sfpload(row + 64), sfpload(row + 192), sfpload(row + 256))
+    sfpstore(s, row)
+    return s
+
+# The fold of a chunk's last block when it is partial: lanes whose `position` (LReg 7, as ep32_fw.cpp's
+# attn_lane_positions makes it) is at least `limit` (FP32 bits) lie past the chunk's end, and their scores become
+# -inf so that they take no part in the maxima.
+@sfpu(offsets=('row',), bits=('limit',), inputs={'position': 7}, outputs={'s': 4}, preserve=(5, 6))
+def sfpu_ep32_attn_fold_masked(row, limit, position):
+    s = attn_fold_chains(sfpload(row), sfpload(row + 64), sfpload(row + 192), sfpload(row + 256))
+    with sfpsetcc(sfpadd(position, sfploadi(limit), negate_b=True), cc='gte0'):
+        s = sfploadi(0xFF800000)
+    sfpstore(s, row)
+    return s
+
+@sfpu(outputs={'m0': 5, 'm1': 6})
+def sfpu_ep32_attn_max_start():
+    m0 = sfploadi(0xFF800000)
+    m1 = sfploadi(0xFF800000)
+    return m0, m1
+
+# The maxima of heads 0..3 (m0) and 4..7 (m1), one per row in every column, to rows row..row+7.
+@sfpu(offsets=('row',), inputs={'m0': 5, 'm1': 6})
+def sfpu_ep32_attn_max_store(row, m0, m1):
+    sfpstore(m0, row)
+    sfpstore(m0, row + 2)
+    sfpstore(m1, row + 4)
+    sfpstore(m1, row + 6)
+
+# 2^d for d <= 0: d rounded to n + f with |f| <= 1/2, 2^f as 1 + c1 f + c2 f^2 (relative error 2.0e-3, below the 2^-7
+# of P in SrcB), d clamped at -100 so the exponent stays in range.
+@sfpu_helper()
+def exp2_quadratic(d):
+    d = sfpmax(d, sfploadi(0xC2C80000))
+    magic = sfploadi(0x4B400000)
+    rounded = sfpadd(d, magic)
+    n = sfpadd(rounded, magic, negate_b=True)
+    f = sfpadd(d, n, negate_b=True)
+    p = sfpmad(f, sfploadi(0x3E75A31A), sfploadi(0x3F33F488))
+    p = sfpmad(p, f, sfploadi(0x3f800000))
+    scale = sfpsetexp(ZERO, sfpiadd(rounded, 127))
+    return sfpmul(scale, p)
+
+# exp2_quadratic of two independent vectors, step by step, so that each step's 2-cycle latency hides behind the
+# other's: the rounded values (magic plus n) and 2^f.
+@sfpu_helper()
+def exp2_quadratic_parts(d0, d1, magic):
+    d0 = sfpmax(d0, sfploadi(0xC2C80000))
+    d1 = sfpmax(d1, sfploadi(0xC2C80000))
+    rounded0 = sfpadd(d0, magic)
+    rounded1 = sfpadd(d1, magic)
+    n0 = sfpadd(rounded0, magic, negate_b=True)
+    n1 = sfpadd(rounded1, magic, negate_b=True)
+    f0 = sfpadd(d0, n0, negate_b=True)
+    f1 = sfpadd(d1, n1, negate_b=True)
+    p0 = sfpmad(f0, sfploadi(0x3E75A31A), sfploadi(0x3F33F488))
+    p1 = sfpmad(f1, sfploadi(0x3E75A31A), sfploadi(0x3F33F488))
+    p0 = sfpmad(p0, f0, sfploadi(0x3f800000))
+    p1 = sfpmad(p1, f1, sfploadi(0x3f800000))
+    return rounded0, rounded1, p0, p1
+
+@sfpu_helper()
+def exp2_quadratic_pair(d0, d1):
+    rounded0, rounded1, p0, p1 = exp2_quadratic_parts(d0, d1, sfploadi(0x4B400000))
+    scale0 = sfpsetexp(ZERO, sfpiadd(rounded0, 127))
+    scale1 = sfpsetexp(ZERO, sfpiadd(rounded1, 127))
+    return sfpmul(scale0, p0), sfpmul(scale1, p1)
+
+# exp2_quadratic_pair with the exponent bias in the magic (1.5 2^23 + 127, odd, so ties round to odd n): the rounded
+# values' low bits are the scales' exponents.
+@sfpu_helper()
+def exp2_biased_pair(d0, d1):
+    rounded0, rounded1, p0, p1 = exp2_quadratic_parts(d0, d1, sfploadi(0x4B40007F))
+    scale0 = sfpsetexp(ZERO, rounded0)
+    scale1 = sfpsetexp(ZERO, rounded1)
+    return sfpmul(scale0, p0), sfpmul(scale1, p1)
+
+# P: exp(score - maximum) as 2^((score - maximum) log2(e)), for the even and odd columns of rows row..row+3 at once.
+@sfpu(templates=('row', 'maximum'), constants={11: 0x3F33F488, 12: 0x3E75A31A, 13: 0x3FB8AA3B, 14: 0xC2C80000})
+def sfpu_ep32_attn_exp():
+    x0 = sfpadd(sfpload(row), sfpload(maximum), negate_b=True)
+    x1 = sfpadd(sfpload(row + 2), sfpload(maximum + 2), negate_b=True)
+    p0, p1 = exp2_quadratic_pair(sfpmul(x0, sfploadi(0x3FB8AA3B)), sfpmul(x1, sfploadi(0x3FB8AA3B)))
+    sfpstore(p0, row)
+    sfpstore(p1, row + 2)
+
+# P of a partial last block, as sfpu_ep32_attn_fold_masked masks it: exactly zero past the chunk's end, so that
+# whatever K and V hold there adds nothing.
+@sfpu(offsets=('row', 'maximum'), bits=('limit',), inputs={'position': 7},
+      constants={11: 0x3F33F488, 12: 0x3E75A31A, 13: 0x3FB8AA3B, 14: 0xC2C80000})
+def sfpu_ep32_attn_exp_masked(row, maximum, limit, position):
+    x = sfpadd(sfpload(row), sfpload(maximum), negate_b=True)
+    p = exp2_quadratic(sfpmul(x, sfploadi(0x3FB8AA3B)))
+    with sfpsetcc(sfpadd(position, sfploadi(limit), negate_b=True), cc='gte0'):
+        p = sfploadi(0)
+    sfpstore(p, row)
+
+# EP32 attention merge (ep32_fw.cpp). Folds a head group's part of a partial (ep32.h: O rows 0..15, sums 16..19,
+# maxima 20..23) at Dst rows `chunk` into the running one at rows `run`. A head's maxima and sums are the same in
+# every column, so the even columns' rescale factors serve the odd columns too.
+@sfpu(offsets=('run', 'chunk'), constants={11: 0x3E2AAAAB, 12: 0x3D2AAAAB, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_ep32_attn_merge(run, chunk):
+    m_run = sfpload(run + 20)
+    m_chunk = sfpload(chunk + 20)
+    m = m_run
+    with sfpsetcc(sfpadd(m_run, m_chunk, negate_b=True), cc='lt0'):
+        m = m_chunk
+    sfpstore(m, run + 20)
+    sfpstore(m, run + 22)
+    b = exp_negative(sfpadd(m_chunk, m, negate_b=True))
+    a = exp_negative(sfpadd(m_run, m, negate_b=True))
+    sfpstore(sfpmad(a, sfpload(run + 16), sfpmul(b, sfpload(chunk + 16))), run + 16)
+    sfpstore(sfpmad(a, sfpload(run + 18), sfpmul(b, sfpload(chunk + 18))), run + 18)
+    sfpstore(sfpmad(a, sfpload(run), sfpmul(b, sfpload(chunk))), run)
+    sfpstore(sfpmad(a, sfpload(run + 2), sfpmul(b, sfpload(chunk + 2))), run + 2)
+    sfpstore(sfpmad(a, sfpload(run + 4), sfpmul(b, sfpload(chunk + 4))), run + 4)
+    sfpstore(sfpmad(a, sfpload(run + 6), sfpmul(b, sfpload(chunk + 6))), run + 6)
+    sfpstore(sfpmad(a, sfpload(run + 8), sfpmul(b, sfpload(chunk + 8))), run + 8)
+    sfpstore(sfpmad(a, sfpload(run + 10), sfpmul(b, sfpload(chunk + 10))), run + 10)
+    sfpstore(sfpmad(a, sfpload(run + 12), sfpmul(b, sfpload(chunk + 12))), run + 12)
+    sfpstore(sfpmad(a, sfpload(run + 14), sfpmul(b, sfpload(chunk + 14))), run + 14)
+
+# The running head group's O divided by its softmax sums, in place.
+@sfpu(offsets=('run',))
+def sfpu_ep32_attn_normalize(run):
+    s = sfpload(run + 16)
+    r = sfprecip(s)
+    r = sfpmul(r, sfpmad(s, r, sfploadi(0x40000000), negate_product=True))
+    sfpstore(sfpmul(sfpload(run), r), run)
+    sfpstore(sfpmul(sfpload(run + 2), r), run + 2)
+    sfpstore(sfpmul(sfpload(run + 4), r), run + 4)
+    sfpstore(sfpmul(sfpload(run + 6), r), run + 6)
+    sfpstore(sfpmul(sfpload(run + 8), r), run + 8)
+    sfpstore(sfpmul(sfpload(run + 10), r), run + 10)
+    sfpstore(sfpmul(sfpload(run + 12), r), run + 12)
+    sfpstore(sfpmul(sfpload(run + 14), r), run + 14)
+
+# DeepSeek V4.1 attention core (dsv41_fw.cpp). A quad of 4 heads' scores at Dst rows row..row+3 (FP32): the even
+# columns at row, the odd at row + 2. A tile's masked run of keys is lo <= position < hi, given as the FP32 bits of
+# lo - 1/2 and hi - 1/2 against the lane's column (LReg 7, as attn_lane_positions makes it; the odd columns' bounds one
+# less), so that a key lies in it where (position - lo) (position - hi) < 0.
+@sfpu(templates=('row',), outputs={'s': 3}, preserve=(4, 5, 6, 7))
+def sfpu_dsv41_attn_load3():
+    s = sfpload(row)
+    return s
+
+@sfpu(templates=('row',), outputs={'s': 4}, preserve=(3, 5, 6, 7))
+def sfpu_dsv41_attn_load4():
+    s = sfpload(row)
+    return s
+
+# A tile's runs for the even (run0) and odd (run1) columns.
+@sfpu(bits=('lo_even', 'hi_even', 'lo_odd', 'hi_odd'), inputs={'position': 7}, outputs={'run0': 5, 'run1': 6})
+def sfpu_dsv41_attn_runs(lo_even, hi_even, lo_odd, hi_odd, position):
+    run0 = sfpmul(sfpadd(position, sfploadi(lo_even), negate_b=True),
+                  sfpadd(position, sfploadi(hi_even), negate_b=True))
+    run1 = sfpmul(sfpadd(position, sfploadi(lo_odd), negate_b=True),
+                  sfpadd(position, sfploadi(hi_odd), negate_b=True))
+    return run0, run1
+
+# A quad's scores in the runs become -inf, or its P zero.
+@sfpu(replay=True, inputs={'run0': 5, 'run1': 6}, preserve=(5, 6, 7))
+def sfpu_dsv41_attn_fill_inf_body(run0, run1):
+    s0 = sfpload(0)
+    with sfpsetcc(run0, cc='lt0'):
+        s0 = sfploadi(0xFF800000)
+    sfpstore(s0, 0)
+    s1 = sfpload(2)
+    with sfpsetcc(run1, cc='lt0'):
+        s1 = sfploadi(0xFF800000)
+    sfpstore(s1, 2)
+
+@sfpu(replay=True, inputs={'run0': 5, 'run1': 6}, preserve=(5, 6, 7))
+def sfpu_dsv41_attn_fill_zero_body(run0, run1):
+    p0 = sfpload(0)
+    with sfpsetcc(run0, cc='lt0'):
+        p0 = sfploadi(0)
+    sfpstore(p0, 0)
+    p1 = sfpload(2)
+    with sfpsetcc(run1, cc='lt0'):
+        p1 = sfploadi(0)
+    sfpstore(p1, 2)
+
+# A quad's maxima (LReg 5, each row's in every lane) to rows row..row+3.
+@sfpu(templates=('row',), inputs={'m': 5})
+def sfpu_dsv41_attn_max_store(m):
+    sfpstore(m, row)
+    sfpstore(m, row + 2)
+
+# -m k for the quad's maxima at `row`, k = c log2(e).
+@sfpu(templates=('row',), inputs={'k': 7}, outputs={'nmk': 6}, preserve=(7,))
+def sfpu_dsv41_attn_quad_scale(k):
+    nmk = sfpneg(sfpmul(sfpload(row), k))
+    return nmk
+
+# P of a quad's scores: exp(c (score - maximum)) as 2^(score k - maximum k).
+@sfpu(replay=True, inputs={'k': 7, 'nmk': 6}, preserve=(6, 7),
+      constants={11: 0x3F33F488, 12: 0x3E75A31A, 13: 0x4B40007F, 14: 0xC2C80000})
+def sfpu_dsv41_attn_exp_body(k, nmk):
+    x0 = sfpmad(sfpload(0), k, nmk)
+    x1 = sfpmad(sfpload(2), k, nmk)
+    p0, p1 = exp2_biased_pair(x0, x1)
+    sfpstore(p0, 0)
+    sfpstore(p1, 2)
+
+# DeepSeek V4.1's attention merger (dsv41_fw.cpp, TtDsv41MergeJob). Its weights a quad of heads at a time from their
+# rows' even columns: k in LReg 7 for the t, then the largest t in LReg 5 and the weighted sums L in LReg 6.
+
+# 2^d for d <= 0 (clamped at -100, LReg 14): d = n + f with f in [-1/2, 1/2], 2^f by its degree-5 Taylor series (the
+# top three coefficients from LRegs 11 to 13), 2^n from the rounded value's low bits (exp2_biased_pair's magic).
+@sfpu_helper()
+def exp2_quintic(d):
+    d = sfpmax(d, sfploadi(0xC2C80000))
+    magic = sfploadi(0x4B40007F)
+    rounded = sfpadd(d, magic)
+    f = sfpadd(d, sfpadd(rounded, magic, negate_b=True), negate_b=True)
+    p = sfpmad(f, sfploadi(0x3AAEC3FF), sfploadi(0x3C1D955B))
+    p = sfpmad(p, f, sfploadi(0x3D635847))
+    p = sfpmad(p, f, sfploadi(0x3E75FDF0))
+    p = sfpmad(p, f, sfploadi(0x3F317218))
+    p = sfpmad(p, f, sfploadi(0x3F800000))
+    return sfpmul(sfpsetexp(ZERO, rounded), p)
+
+@sfpu(offsets=('row',), outputs={'m': 5}, preserve=(7,))
+def sfpu_dsv41_merge_sink_t(row):
+    m = sfpload(row)
+    return m
+
+# t = k m of a partial's maxima at `row`, in place, and in LReg 3 for SFPSWAP into the largest.
+@sfpu(offsets=('row',), inputs={'k': 7}, outputs={'t': 3}, preserve=(5, 7))
+def sfpu_dsv41_merge_t(row, k):
+    t = sfpmul(sfpload(row), k)
+    sfpstore(t, row)
+    return t
+
+@sfpu(offsets=('row',), inputs={'m': 5}, outputs={'sink': 6}, preserve=(5,),
+      constants={11: 0x3AAEC3FF, 12: 0x3C1D955B, 13: 0x3D635847, 14: 0xC2C80000})
+def sfpu_dsv41_merge_sink_weight(row, m):
+    sink = exp2_quintic(sfpadd(sfpload(row), m, negate_b=True))
+    return sink
+
+# A partial's weight 2^(t - M) over its t at `row`, in place, and L plus it times the partial's sums at `sums`.
+@sfpu(offsets=('row', 'sums'), inputs={'m': 5, 'l': 6}, outputs={'l_next': 6}, preserve=(5,),
+      constants={11: 0x3AAEC3FF, 12: 0x3C1D955B, 13: 0x3D635847, 14: 0xC2C80000})
+def sfpu_dsv41_merge_weight(row, sums, m, l):
+    w = exp2_quintic(sfpadd(sfpload(row), m, negate_b=True))
+    sfpstore(w, row)
+    l_next = sfpmad(w, sfpload(sums), l)
+    return l_next
+
+@sfpu(inputs={'l': 6}, outputs={'r': 6})
+def sfpu_dsv41_merge_recip(l):
+    r = sfprecip(l)
+    r = sfpmul(r, sfpmad(l, r, sfploadi(0x40000000), negate_product=True))
+    return r
+
+@sfpu(templates=('row',), inputs={'r': 6})
+def sfpu_dsv41_merge_store_r(r):
+    sfpstore(r, row)
+
+@sfpu(templates=('row',), outputs={'r': 6})
+def sfpu_dsv41_merge_load_r():
+    r = sfpload(row)
+    return r
+
+# A partial's SrcB rows for heads 4q to 4q + 3 (dsv41.h, TtDsv41MergeJob): their weights, 2^(t - M) at `row` times
+# 1 / L, as two planes of 7 significant bits to `out`'s even columns ([plane][head], the odd columns zero).
+@sfpu(templates=('out',), offsets=('row',), inputs={'r': 6})
+def sfpu_dsv41_merge_planes(row, r):
+    a = sfpmul(sfpload(row), r)
+    p0 = sfpshft(sfpshft(a, -17), 17)
+    sfpstore(p0, out)
+    p1 = sfpshft(sfpshft(sfpadd(a, p0, negate_b=True), -17), 17)
+    sfpstore(p1, out + 8)
+
+@sfpu(offsets=('row',))
+def sfpu_dsv41_merge_zero(row):
+    sfpstore(ZERO, row)
+    sfpstore(ZERO, row + 2)
+
+# The inverse RoPE of 4 heads' rows at `row` (pairs of adjacent columns) by the cosines and sines at `rope`.
+@sfpu(templates=('row', 'rope'))
+def sfpu_dsv41_merge_rope():
+    x = sfpload(row)
+    y = sfpload(row + 2)
+    c = sfpload(rope)
+    s = sfpload(rope + 2)
+    sfpstore(sfpmad(y, s, sfpmul(x, c)), row)
+    sfpstore(sfpmad(x, s, sfpmul(y, c), negate_product=True), row + 2)
+
+# A window entry (dsv41_fw.cpp, dsv41_kv_entry): the row's kv in FP32 Dst rows from 0 (chunk c at row c), kv_norm's
+# weights 32 rows on.
+
+# The squares' lane accumulators zeroed, RWC at row 0.
+@sfpu(outputs={'acc0': 4, 'acc1': 5})
+def sfpu_dsv41_kv_squares_zero():
+    setrwc(dst=0)
+    acc0 = ZERO
+    acc1 = ZERO
+    return acc0, acc1
+
+# The squares of 4 kv rows at `row` into the lane accumulators, as sfpu_squares_body adds them.
+@sfpu(offsets=('row',), inputs={'acc0': 4, 'acc1': 5}, outputs={'acc0': 4, 'acc1': 5})
+def sfpu_dsv41_kv_squares(row, acc0, acc1):
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    acc0 = sfpmad(a, a, acc0)
+    acc1 = sfpmad(b, b, acc1)
+    return acc0, acc1
+
+# A q_a job's sums of squares of 4 rows: zeroed, then a chunk's rows at `row` a call (even, then odd
+# columns), then each row's total by rotations in every lane of its even half at `row`.
+@sfpu(outputs={'acc': 4})
+def sfpu_dsv41_row_squares_zero():
+    setrwc(dst=0)
+    acc = ZERO
+    return acc
+
+@sfpu(offsets=('row',), inputs={'acc': 4}, outputs={'acc': 4})
+def sfpu_dsv41_row_squares(row, acc):
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    acc = sfpmad(a, a, acc)
+    acc = sfpmad(b, b, acc)
+    return acc
+
+@sfpu(offsets=('row',), inputs={'acc': 4})
+def sfpu_dsv41_row_squares_store(row, acc):
+    sfpstore(reduce_subvec_sum(acc), row)
+
+# q_norm's weights on a q_a job's rows (dsv41_fw.cpp, shared_q_a_out). The 4 tiles' weights, tile t's 16 in Dst row
+# t, to 4 copies a tile in the rows from 4 + 4 t: a load is the 4 rows' lanes, so 4 loads transposed are a tile each.
+@sfpu()
+def sfpu_dsv41_q_a_spread():
+    setrwc(dst=0)
+    a = sfpload(0)
+    b = sfpload(0)
+    c = sfpload(0)
+    d = sfpload(0)
+    e = sfpload(2)
+    f = sfpload(2)
+    g = sfpload(2)
+    h = sfpload(2)
+    a, b, c, d, e, f, g, h = sfptransp(a, b, c, d, e, f, g, h)
+    sfpstore(a, 4)
+    sfpstore(e, 6)
+    sfpstore(b, 8)
+    sfpstore(f, 10)
+    sfpstore(c, 12)
+    sfpstore(g, 14)
+    sfpstore(d, 16)
+    sfpstore(h, 18)
+
+# A tile's 16 weights from the 4 Dst rows at `weights` (a copy each), then 4 of the tile's rows at the math offset
+# times them, in place.
+@sfpu(offsets=('weights',), outputs={'even': 6, 'odd': 7})
+def sfpu_dsv41_q_a_weights(weights):
+    setrwc(dst=0)
+    even = sfpload(weights)
+    odd = sfpload(weights + 2)
+    return even, odd
+
+@sfpu(inputs={'even': 6, 'odd': 7}, preserve=(6, 7))
+def sfpu_dsv41_q_a_weigh(even, odd):
+    sfpstore(sfpmul(sfpload(0), even), 0)
+    sfpstore(sfpmul(sfpload(2), odd), 2)
+
+# 4 kv rows at `row` times the norm's scale r, then times their weights.
+@sfpu(offsets=('row',), inputs={'r': 7}, preserve=(7,))
+def sfpu_dsv41_kv_scale(row, r):
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    sfpstore(sfpmul(sfpmul(a, r), sfpload(row + 32)), row)
+    sfpstore(sfpmul(sfpmul(b, r), sfpload(row + 34)), row + 2)
+
+# The RoPE of 4 kv rows at `row` (pairs of adjacent columns) by their cosines and sines at `rope`.
+@sfpu(templates=('row', 'rope'))
+def sfpu_dsv41_kv_rope():
+    x = sfpload(row)
+    y = sfpload(row + 2)
+    c = sfpload(rope)
+    s = sfpload(rope + 2)
+    sfpstore(sfpmad(y, s, sfpmul(x, c), negate_product=True), row)
+    sfpstore(sfpmad(x, s, sfpmul(y, c)), row + 2)
+
+# The compressor's pool (dsv41_fw.cpp's dsv41_compress): 4 rows at `row` of kv0 + (kv1 - kv0)
+# sigmoid(gate1 - gate0), rounded to BF16 over kv0 (kv1 96 rows on, gate0 128 and gate1 160).
+@sfpu(offsets=('row',))
+def sfpu_dsv41_compress_pool(row):
+    setrwc(dst=0)
+    g = mhc_sigmoid(sfpadd(sfpload(row + 160), sfpload(row + 128), negate_b=True))
+    kv0 = sfpload(row)
+    sfpstore(sfpround(sfpmad(g, sfpadd(sfpload(row + 96), kv0, negate_b=True), kv0), fmt='bf16', rounding='nearest'), row)
+    g = mhc_sigmoid(sfpadd(sfpload(row + 162), sfpload(row + 130), negate_b=True))
+    kv0 = sfpload(row + 2)
+    sfpstore(sfpround(sfpmad(g, sfpadd(sfpload(row + 98), kv0, negate_b=True), kv0), fmt='bf16', rounding='nearest'),
+             row + 2)
+
+# 4 compressor rows at `row` times the norm's scale r, then times their weights at `weights`, rounded to BF16 (the
+# latent).
+@sfpu(offsets=('row', 'weights'), inputs={'r': 7}, preserve=(7,))
+def sfpu_dsv41_compress_scale(row, weights, r):
+    a = sfpload(row)
+    b = sfpload(row + 2)
+    sfpstore(sfpround(sfpmul(sfpmul(a, r), sfpload(weights)), fmt='bf16', rounding='nearest'), row)
+    sfpstore(sfpround(sfpmul(sfpmul(b, r), sfpload(weights + 2)), fmt='bf16', rounding='nearest'), row + 2)
+
+# DeepSeek V4.1's mHC site on a row's 128 columns of the chip's slice (dsv41_fw.cpp, TtDsv41MhcJob), FP32 Dst rows from
+# the row's (DEST_TARGET_REG_CFG_MATH_Offset), two 64-value blocks each: the 4 input streams at +0, +8, +16, +24, the
+# sublayer's output y at +32, the norm weight at +40, the output streams at +48 + 8 j, x times the norm weight at +80,
+# the lane partials of the output streams' squares at +88 and of x's at +92.
+
+# Output stream j: sum_i comb[i][j] h_i + post_j y, rounded to BF16.
+@sfpu(templates=('j',), bits=('c0_bits', 'c1_bits', 'c2_bits', 'c3_bits', 'post_bits'))
+def sfpu_mhc_expand(c0_bits, c1_bits, c2_bits, c3_bits, post_bits):
+    c0 = sfploadi(c0_bits)
+    c1 = sfploadi(c1_bits)
+    c2 = sfploadi(c2_bits)
+    c3 = sfploadi(c3_bits)
+    post = sfploadi(post_bits)
+    z = sfpmul(sfpload(0), c0)
+    z = sfpmad(sfpload(8), c1, z)
+    z = sfpmad(sfpload(16), c2, z)
+    z = sfpmad(sfpload(24), c3, z)
+    z = sfpmad(sfpload(32), post, z)
+    sfpstore(sfpround(z, fmt='bf16', rounding='nearest'), 48 + 8 * j)
+    z = sfpmul(sfpload(2), c0)
+    z = sfpmad(sfpload(10), c1, z)
+    z = sfpmad(sfpload(18), c2, z)
+    z = sfpmad(sfpload(26), c3, z)
+    z = sfpmad(sfpload(34), post, z)
+    sfpstore(sfpround(z, fmt='bf16', rounding='nearest'), 50 + 8 * j)
+    z = sfpmul(sfpload(4), c0)
+    z = sfpmad(sfpload(12), c1, z)
+    z = sfpmad(sfpload(20), c2, z)
+    z = sfpmad(sfpload(28), c3, z)
+    z = sfpmad(sfpload(36), post, z)
+    sfpstore(sfpround(z, fmt='bf16', rounding='nearest'), 52 + 8 * j)
+    z = sfpmul(sfpload(6), c0)
+    z = sfpmad(sfpload(14), c1, z)
+    z = sfpmad(sfpload(22), c2, z)
+    z = sfpmad(sfpload(30), c3, z)
+    z = sfpmad(sfpload(38), post, z)
+    sfpstore(sfpround(z, fmt='bf16', rounding='nearest'), 54 + 8 * j)
+
+@sfpu(bits=('p0_bits', 'p1_bits', 'p2_bits', 'p3_bits'), outputs={'p0': 4, 'p1': 5, 'p2': 6, 'p3': 7})
+def sfpu_mhc_collapse_pre(p0_bits, p1_bits, p2_bits, p3_bits):
+    p0 = sfploadi(p0_bits)
+    p1 = sfploadi(p1_bits)
+    p2 = sfploadi(p2_bits)
+    p3 = sfploadi(p3_bits)
+    return p0, p1, p2, p3
+
+# One half (`half` 0 or 2) of both blocks of the next site's collapse of the output streams by its pre: x rounded to
+# BF16, x times the norm weight, and the lane partials of the streams' squares and of x's, block 0's then block 1's.
+@sfpu(templates=('half',), inputs={'p0': 4, 'p1': 5, 'p2': 6, 'p3': 7}, preserve=(4, 5, 6, 7))
+def sfpu_mhc_collapse_half(p0, p1, p2, p3):
+    a = sfpload(48 + half)
+    x = sfpmul(a, p0)
+    h = sfpmul(a, a)
+    a = sfpload(56 + half)
+    x = sfpmad(a, p1, x)
+    h = sfpmad(a, a, h)
+    a = sfpload(64 + half)
+    x = sfpmad(a, p2, x)
+    h = sfpmad(a, a, h)
+    a = sfpload(72 + half)
+    x = sfpmad(a, p3, x)
+    h = sfpmad(a, a, h)
+    x = sfpround(x, fmt='bf16', rounding='nearest')
+    q = sfpmul(x, x)
+    sfpstore(sfpmul(x, sfpload(40 + half)), 80 + half)
+    a = sfpload(52 + half)
+    x = sfpmul(a, p0)
+    h = sfpmad(a, a, h)
+    a = sfpload(60 + half)
+    x = sfpmad(a, p1, x)
+    h = sfpmad(a, a, h)
+    a = sfpload(68 + half)
+    x = sfpmad(a, p2, x)
+    h = sfpmad(a, a, h)
+    a = sfpload(76 + half)
+    x = sfpmad(a, p3, x)
+    h = sfpmad(a, a, h)
+    sfpstore(h, 88 + half)
+    x = sfpround(x, fmt='bf16', rounding='nearest')
+    sfpstore(sfpmad(x, x, q), 92 + half)
+    sfpstore(sfpmul(x, sfpload(44 + half)), 84 + half)
+
+# The row's totals of the streams' squares (in every lane of +88's even half) and of x's (+92's).
+@sfpu()
+def sfpu_mhc_totals():
+    x = squares_total(sfpload(88), sfpload(90))
+    sfpstore(x, 88)
+    x = squares_total(sfpload(92), sfpload(94))
+    sfpstore(x, 92)
+
+# The drafter's means (dsv41_fw.cpp, mhc_means): two Dst rows of a summer row's 4 streams, a stream 8 rows after
+# another from the SFPU's Dst offset, added in stream order, times 0.25, rounded to BF16 over stream 0's.
+@sfpu()
+def sfpu_dsv41_mean_body():
+    a = sfpadd(sfpadd(sfpadd(sfpload(0), sfpload(8)), sfpload(16)), sfpload(24))
+    sfpstore(sfpround(sfpmuli(a, 0x3E80), fmt='bf16', rounding='nearest'), 0)
+
+# The hc_fn dots (dsv41_fw.cpp, TtDsv41MhcDotsJob): 6 of a group's 12 dots, from `d` on, of a row's 512 output stream
+# values (16 vectors of 32 from Dst row 384) with hc_fn's (dot k's from Dst row 32 k), into lane accumulators. One
+# vector a replay, DEST_TARGET_REG_CFG_MATH_Offset at 2 v for vector v.
+@sfpu(replay=True, templates=('d',), inputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5},
+      outputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5})
+def sfpu_mhc_dots6_body(a0, a1, a2, a3, a4, a5):
+    h = sfpload(384)
+    a0 = sfpmad(h, sfpload(32 * d), a0)
+    a1 = sfpmad(h, sfpload(32 * d + 32), a1)
+    a2 = sfpmad(h, sfpload(32 * d + 64), a2)
+    a3 = sfpmad(h, sfpload(32 * d + 96), a3)
+    a4 = sfpmad(h, sfpload(32 * d + 128), a4)
+    a5 = sfpmad(h, sfpload(32 * d + 160), a5)
+    return a0, a1, a2, a3, a4, a5
+
+@sfpu(outputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5})
+def sfpu_mhc_dots6_zero():
+    a0 = sfpadd(ZERO, ZERO)
+    a1 = sfpadd(ZERO, ZERO)
+    a2 = sfpadd(ZERO, ZERO)
+    a3 = sfpadd(ZERO, ZERO)
+    a4 = sfpadd(ZERO, ZERO)
+    a5 = sfpadd(ZERO, ZERO)
+    return a0, a1, a2, a3, a4, a5
+
+# The 6 accumulators from dot `d` on to their lane partials at Dst row 416 + 4 k.
+@sfpu(templates=('d',), inputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5})
+def sfpu_mhc_dots6_store(a0, a1, a2, a3, a4, a5):
+    sfpstore(a0, 416 + 4 * d)
+    sfpstore(a1, 420 + 4 * d)
+    sfpstore(a2, 424 + 4 * d)
+    sfpstore(a3, 428 + 4 * d)
+    sfpstore(a4, 432 + 4 * d)
+    sfpstore(a5, 436 + 4 * d)
+
+# A summer row's 6 dot accumulators (TtDsv41HcRowDotsJob) stored at their lane partials from Dst row `p` (4 a dot), and
+# each dot's total of its lanes in every lane of its partial's even half.
+@sfpu(templates=('p',), inputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5})
+def sfpu_hc_dots6_store(a0, a1, a2, a3, a4, a5):
+    sfpstore(a0, p)
+    sfpstore(a1, p + 4)
+    sfpstore(a2, p + 8)
+    sfpstore(a3, p + 12)
+    sfpstore(a4, p + 16)
+    sfpstore(a5, p + 20)
+
+# A summer row's sum of squares of its chunk's streams (the h of sfpu_mhc_dots6_body) in lane accumulator 0: zeroed,
+# then one vector a call (DEST_TARGET_REG_CFG_MATH_Offset at 2 v for vector v), then stored at Dst row `p`.
+@sfpu(outputs={'a0': 0})
+def sfpu_hc_squares_zero():
+    a0 = sfpadd(ZERO, ZERO)
+    return a0
+
+@sfpu(inputs={'a0': 0}, outputs={'a0': 0})
+def sfpu_hc_squares_body(a0):
+    h = sfpload(384)
+    a0 = sfpmad(h, h, a0)
+    return a0
+
+@sfpu(templates=('p',), inputs={'a0': 0})
+def sfpu_hc_squares_store(a0):
+    sfpstore(a0, p)
+
+@sfpu(templates=('p',))
+def sfpu_hc_dot_total():
+    x = squares_total(sfpload(p), ZERO)
+    sfpstore(x, p)
+
+# A slot's 6 accumulators' lane totals at once (the prefill image's dot members, dsv41_hc_dots_fw.cpp), in
+# sfpu_hc_dot_total's bits: each dot's adds are squares_total's in its order, the accumulators transposed so that a
+# dot is a row of the sums. Dots 0 to 3 lie in x's rows and 4 and 5 in y's first two, each in every lane of its row.
+@sfpu_helper()
+def hc_dots6_totals(a0, a1, a2, a3, a4, a5):
+    a0 = sfpadd(ZERO, a0)
+    a1 = sfpadd(ZERO, a1)
+    a2 = sfpadd(ZERO, a2)
+    a3 = sfpadd(ZERO, a3)
+    a4 = sfpadd(ZERO, a4)
+    a5 = sfpadd(ZERO, a5)
+    z0 = sfpadd(ZERO, ZERO)
+    z1 = sfpadd(ZERO, ZERO)
+    r0, r1, r2, r3, r4, r5, r6, r7 = sfptransp(a0, a1, a2, a3, a4, a5, z0, z1)
+    x = sfpadd(r1, r0)
+    x = sfpadd(r2, x)
+    x = sfpadd(r3, x)
+    y = sfpadd(r5, r4)
+    y = sfpadd(r6, y)
+    y = sfpadd(r7, y)
+    x, y = reduce_subvec_sum_pair(x, y)
+    return x, y
+
+# The totals of a site's first chunk stored as a row's running sums at Dst row `row` (x in its 4 rows' even columns,
+# y in their odd), and a later chunk's added to the sums there, as a summer's BRISC adds a chunk's totals.
+@sfpu(offsets=('row',), inputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5})
+def sfpu_hc_dots6_sums_first(row, a0, a1, a2, a3, a4, a5):
+    x, y = hc_dots6_totals(a0, a1, a2, a3, a4, a5)
+    sfpstore(x, row)
+    sfpstore(y, row + 2)
+
+@sfpu(offsets=('row',), inputs={'a0': 0, 'a1': 1, 'a2': 2, 'a3': 3, 'a4': 4, 'a5': 5})
+def sfpu_hc_dots6_sums_next(row, a0, a1, a2, a3, a4, a5):
+    x, y = hc_dots6_totals(a0, a1, a2, a3, a4, a5)
+    sfpstore(sfpadd(sfpload(row), x), row)
+    sfpstore(sfpadd(sfpload(row + 2), y), row + 2)
+
+# The same for the chunk's sum of squares, sfpu_hc_squares_body's accumulator.
+@sfpu(offsets=('row',), inputs={'a0': 0})
+def sfpu_hc_squares_sum_first(row, a0):
+    sfpstore(squares_total(a0, ZERO), row)
+
+@sfpu(offsets=('row',), inputs={'a0': 0})
+def sfpu_hc_squares_sum_next(row, a0):
+    t = squares_total(a0, ZERO)
+    sfpstore(sfpadd(sfpload(row), t), row)
+
+# The 8 places' partials of two rows summed in place order, every word a lane (prefill's mixer, hc_place_sums_math):
+# place p's two rows as unpacked at Dst rows p `stride` to p `stride` + 3 (DEST_TARGET_REG_CFG_MATH_Offset at 4 v for
+# row pair v), their even columns and then their odd, each sum over the first place's word.
+@sfpu(templates=('stride',))
+def sfpu_hc_place_sums():
+    a = sfpload(0)
+    a = sfpadd(a, sfpload(stride))
+    a = sfpadd(a, sfpload(2 * stride))
+    a = sfpadd(a, sfpload(3 * stride))
+    a = sfpadd(a, sfpload(4 * stride))
+    a = sfpadd(a, sfpload(5 * stride))
+    a = sfpadd(a, sfpload(6 * stride))
+    a = sfpadd(a, sfpload(7 * stride))
+    sfpstore(a, 0)
+    b = sfpload(2)
+    b = sfpadd(b, sfpload(stride + 2))
+    b = sfpadd(b, sfpload(2 * stride + 2))
+    b = sfpadd(b, sfpload(3 * stride + 2))
+    b = sfpadd(b, sfpload(4 * stride + 2))
+    b = sfpadd(b, sfpload(5 * stride + 2))
+    b = sfpadd(b, sfpload(6 * stride + 2))
+    b = sfpadd(b, sfpload(7 * stride + 2))
+    sfpstore(b, 2)
+
+# A dot's total of its lanes at Dst row 416 (DEST_TARGET_REG_CFG_MATH_Offset at 4 k for dot k), in every lane of its
+# partial's even half.
+@sfpu()
+def sfpu_mhc_dot_total():
+    x = squares_total(sfpload(416), ZERO)
+    sfpstore(x, 416)
+
+# The mHC mixes with rows on the lanes (dsv41_fw.cpp, TtDsv41MhcMixJob): quantity q of 32 rows at Dst row 4 q (even
+# columns), the kernels at DEST_TARGET_REG_CFG_MATH_Offset of their quantity.
+
+# 1/s for positive normal s: the approximate reciprocal, then two Newton steps.
+@sfpu_helper()
+def mhc_recip(s):
+    r = sfprecip(s)
+    r = sfpmul(r, sfpmad(s, r, sfploadi(0x40000000), negate_product=True))
+    r = sfpmul(r, sfpmad(s, r, sfploadi(0x40000000), negate_product=True))
+    return r
+
+# hc_eps (TT_DSV41_MHC_EPS_BITS).
+@sfpu_helper()
+def mhc_eps():
+    return sfploadi(0x358637BD)
+
+# The logistic sigmoid: 1 / (1 + exp(-|x|)), times exp(-|x|) for x < 0.
+@sfpu_helper()
+def mhc_sigmoid(x):
+    e = exp_negative(sfpsetsgn(x, sign=1))
+    r = mhc_recip(sfpadd(e, sfploadi(0x3F800000)))
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, r)
+    return r
+
+@sfpu(outputs={'inv': 7})
+def sfpu_mhc_inverse_load():
+    inv = sfpload(96)
+    return inv
+
+# A logit: the dot times the rows' inverse RMS, times the group's scale, plus its base.
+@sfpu(bits=('scale_bits', 'base_bits'), inputs={'inv': 7}, preserve=(7,))
+def sfpu_mhc_logit(inv, scale_bits, base_bits):
+    sfpstore(sfpmad(sfpmul(sfpload(0), inv), sfploadi(scale_bits), sfploadi(base_bits)), 0)
+
+# pre: sigmoid plus hc_eps.
+@sfpu()
+def sfpu_mhc_pre():
+    sfpstore(sfpadd(mhc_sigmoid(sfpload(0)), mhc_eps()), 0)
+
+# post: twice the sigmoid.
+@sfpu()
+def sfpu_mhc_post():
+    s = mhc_sigmoid(sfpload(0))
+    sfpstore(sfpadd(s, s), 0)
+
+# A comb row's 4 logits (at +0, +4, +8, +12) to their exponentials less the row's maximum.
+@sfpu()
+def sfpu_mhc_softmax_exp():
+    m = sfpload(0)
+    x = sfpload(4)
+    with sfpsetcc(sfpadd(x, m, negate_b=True), cc='gte0'):
+        m = x
+    x = sfpload(8)
+    with sfpsetcc(sfpadd(x, m, negate_b=True), cc='gte0'):
+        m = x
+    x = sfpload(12)
+    with sfpsetcc(sfpadd(x, m, negate_b=True), cc='gte0'):
+        m = x
+    sfpstore(exp_negative(sfpadd(sfpload(0), m, negate_b=True)), 0)
+    sfpstore(exp_negative(sfpadd(sfpload(4), m, negate_b=True)), 4)
+    sfpstore(exp_negative(sfpadd(sfpload(8), m, negate_b=True)), 8)
+    sfpstore(exp_negative(sfpadd(sfpload(12), m, negate_b=True)), 12)
+
+# The row's exponentials over their sum, plus hc_eps.
+@sfpu()
+def sfpu_mhc_softmax_scale():
+    a = sfpload(0)
+    b = sfpload(4)
+    c = sfpload(8)
+    d = sfpload(12)
+    r = mhc_recip(sfpadd(sfpadd(sfpadd(a, b), c), d))
+    eps = mhc_eps()
+    sfpstore(sfpmad(a, r, eps), 0)
+    sfpstore(sfpmad(b, r, eps), 4)
+    sfpstore(sfpmad(c, r, eps), 8)
+    sfpstore(sfpmad(d, r, eps), 12)
+
+# 4 comb entries `stride` Dst rows apart (a row: 4, a column: 16) over their sum plus hc_eps.
+@sfpu(templates=('stride',))
+def sfpu_mhc_normalize():
+    a = sfpload(0)
+    b = sfpload(stride)
+    c = sfpload(2 * stride)
+    d = sfpload(3 * stride)
+    r = mhc_recip(sfpadd(sfpadd(sfpadd(sfpadd(a, b), c), d), mhc_eps()))
+    sfpstore(sfpmul(a, r), 0)
+    sfpstore(sfpmul(b, r), stride)
+    sfpstore(sfpmul(c, r), 2 * stride)
+    sfpstore(sfpmul(d, r), 3 * stride)
+
+# The router's scores (dsv41_fw.cpp), lanewise on vectors of 32 values at DEST_TARGET_REG_CFG_MATH_Offset 2 v
+# for vector v.
+
+# log(1 + e) for 0 <= e <= 1: 2 atanh(t), t = e / (2 + e) <= 1/3, its series to t^11 (error below 2e-7 of log 2).
+@sfpu_helper()
+def log1p_unit(e):
+    t = sfpmul(e, mhc_recip(sfpadd(e, sfploadi(0x40000000))))
+    t2 = sfpmul(t, t)
+    p = sfpmad(t2, sfploadi(0x3DBA2E8C), sfploadi(0x3DE38E39)) # 1/11, 1/9
+    p = sfpmad(p, t2, sfploadi(0x3E124925)) # 1/7
+    p = sfpmad(p, t2, sfploadi(0x3E4CCCCD)) # 1/5
+    p = sfpmad(p, t2, sfploadi(0x3EAAAAAB)) # 1/3
+    p = sfpmad(p, t2, sfploadi(0x3F800000))
+    return sfpmul(sfpadd(t, t), p)
+
+# sqrt(y) for y >= 0: y plus 2^-100 (exact from 2^-76 up) keeps 1/sqrt finite; a seed from y's bits halved, times
+# 2^63.46 (within 3% of sqrt(y)), its approximate reciprocal, three Newton steps for 1/sqrt(y), then y times it.
+@sfpu_helper()
+def sqrt_nonnegative(y):
+    y = sfpadd(y, sfploadi(0x0D800000))
+    r = sfprecip(sfpmul(sfpshft(y, -1), sfploadi(0x5F2FC44D)))
+    h = sfpmul(y, sfploadi(0x3F000000))
+    r = sfpmul(r, sfpmad(h, sfpmul(r, r), sfploadi(0x3FC00000), negate_product=True))
+    r = sfpmul(r, sfpmad(h, sfpmul(r, r), sfploadi(0x3FC00000), negate_product=True))
+    r = sfpmul(r, sfpmad(h, sfpmul(r, r), sfploadi(0x3FC00000), negate_product=True))
+    return sfpmul(y, r)
+
+# A vector's scores, its planes a piece's 24 Dst rows apart: z, its 8 places' partial logits (Dst 24 q, place order)
+# summed in order times the row scale s (192); the score sqrt(softplus(z)), softplus as max(z, 0) + log(1 + exp(-|z|)),
+# to 240, and it plus the bias (216) to 264.
+@sfpu()
+def sfpu_router_score():
+    x = sfpadd(sfpload(0), sfpload(24))
+    x = sfpadd(x, sfpload(48))
+    x = sfpadd(x, sfpload(72))
+    x = sfpadd(x, sfpload(96))
+    x = sfpadd(x, sfpload(120))
+    x = sfpadd(x, sfpload(144))
+    x = sfpadd(x, sfpload(168))
+    z = sfpmul(x, sfpload(192))
+    y = sfpadd(sfpmax(z, ZERO), log1p_unit(exp_negative(sfpsetsgn(z, sign=1))))
+    score = sqrt_nonnegative(y)
+    sfpstore(score, 240)
+    sfpstore(sfpadd(score, sfpload(216)), 264)
+
+# DeepSeek V4.1's Engram gate on a summer (dsv41_fw.cpp, TtDsv41EngramGateJob), FP32 Dst rows, a row's chunk of 128
+# columns at a time: stream j at 8 j, its key at 32 + 8 j, its gate weight at 64 + 8 j, and the lane partials of
+# stream j's sums over the row's chunks at 96 + 12 j (h w key), 100 + 12 j (h h) and 104 + 12 j (key key).
+@sfpu()
+def sfpu_engram_sums_zero():
+    z = sfpadd(ZERO, ZERO)
+    sfpstore(z, 96)
+    sfpstore(z, 100)
+    sfpstore(z, 104)
+    sfpstore(z, 108)
+    sfpstore(z, 112)
+    sfpstore(z, 116)
+    sfpstore(z, 120)
+    sfpstore(z, 124)
+    sfpstore(z, 128)
+    sfpstore(z, 132)
+    sfpstore(z, 136)
+    sfpstore(z, 140)
+
+# Stream j's chunk into its sums' lane partials.
+@sfpu(templates=('j',))
+def sfpu_engram_sums():
+    a = sfpload(96 + 12 * j)
+    b = sfpload(100 + 12 * j)
+    c = sfpload(104 + 12 * j)
+    h = sfpload(8 * j)
+    k = sfpload(32 + 8 * j)
+    a = sfpmad(sfpmul(h, sfpload(64 + 8 * j)), k, a)
+    b = sfpmad(h, h, b)
+    c = sfpmad(k, k, c)
+    h = sfpload(2 + 8 * j)
+    k = sfpload(34 + 8 * j)
+    a = sfpmad(sfpmul(h, sfpload(66 + 8 * j)), k, a)
+    b = sfpmad(h, h, b)
+    c = sfpmad(k, k, c)
+    h = sfpload(4 + 8 * j)
+    k = sfpload(36 + 8 * j)
+    a = sfpmad(sfpmul(h, sfpload(68 + 8 * j)), k, a)
+    b = sfpmad(h, h, b)
+    c = sfpmad(k, k, c)
+    h = sfpload(6 + 8 * j)
+    k = sfpload(38 + 8 * j)
+    a = sfpmad(sfpmul(h, sfpload(70 + 8 * j)), k, a)
+    b = sfpmad(h, h, b)
+    c = sfpmad(k, k, c)
+    sfpstore(a, 96 + 12 * j)
+    sfpstore(b, 100 + 12 * j)
+    sfpstore(c, 104 + 12 * j)
+
+# The image tower's aligner (npf_tower_fw.cpp): the GELU of 4 rows' even columns at Dst row 0, FP32 in place, as
+# x sigmoid(x (c1 + c3 x x)) (npf_tower.h), c1 and c3 in LRegs 11 and 12. The sigmoid's sign is x's: z has it.
+@sfpu(constants={11: 0x3FCC422A, 12: 0x3D922279, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_tower_gelu():
+    x = sfpload(0)
+    z = sfpmul(x, sfpmad(sfpmul(x, x), sfploadi(0x3D922279), sfploadi(0x3FCC422A)))
+    e, r = sigmoid_parts(z)
+    x = sfpload(0)
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, r)
+    sfpstore(sfpmul(x, r), 0)
+
+# The tower's SwiGLU: 4 rows of a gate at Dst row 0 and of its up 256 rows on, FP32; gate sigmoid(gate) up over the
+# gate.
+@sfpu(constants={11: 0x3E2AAAAB, 12: 0x3D2AAAAB, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_tower_swiglu():
+    e, r = sigmoid_parts(sfpload(0))
+    x = sfpload(0)
+    with sfpsetcc(x, cc='lt0'):
+        r = sfpmul(e, r)
+    sfpstore(sfpmul(sfpmul(x, r), sfpload(256)), 0)
+
+# The tower's attention weights: exp(score / 8) of 4 rows of nonpositive scores at Dst row 0, FP32 in place.
+@sfpu(constants={11: 0x3E2AAAAB, 12: 0x3D2AAAAB, 13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_tower_exp():
+    sfpstore(exp_negative(sfpmul(sfpload(0), sfploadi(0x3E000000))), 0)
+
+# b where a - b is negative, else a.
+@sfpu_helper()
+def tower_larger(a, b):
+    m = a
+    with sfpsetcc(sfpadd(a, b, negate_b=True), cc='lt0'):
+        m = b
+    return m
+
+# The tower's attention, first pass: 4 rows of a unit of keys' scores in four tiles 128 Dst rows apart, FP32; their
+# largest by column over the first tile's.
+@sfpu()
+def sfpu_tower_max():
+    a = tower_larger(sfpload(0), sfpload(128))
+    b = tower_larger(sfpload(256), sfpload(384))
+    sfpstore(tower_larger(a, b), 0)

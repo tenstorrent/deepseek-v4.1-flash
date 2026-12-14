@@ -1,0 +1,9 @@
+# The Python of the reference tools (tools/dsv41_ref.py, dsv41_dump.py, dsv41_token_map.py):
+# development only, never the installed program. Python 3.10.12; torch from https://download.pytorch.org/whl/cpu.
+torch==2.14.1+cpu
+numpy==2.2.6
+safetensors==0.8.0
+# The release's inference/engram.py (the token map and the primes) and its tokenizer.
+sympy==1.14.0
+tokenizers==0.23.3
+transformers==5.20.2
