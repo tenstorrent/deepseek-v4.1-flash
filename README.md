@@ -6,8 +6,16 @@ them.
 
 ## Overview
 
-This is the source behind TODO(release): link to the post. It is a reference to read and to reproduce results with,
-published as it serves. It is not developed in this repository.
+This repository is one *world* in the sense of the post it accompanies (TODO(release): link to the post):
+everything that runs at inference time for one model on one machine, from the firmware on every core to the HTTP
+endpoint, with no framework or shared runtime underneath. The post explains why we build this way: agents get the
+full expressivity of the hardware, the whole stack is regenerated for each target from a spec, and benchmarks and
+evals take the place of line-by-line review. The source is published as it serves and is not developed in this
+repository.
+
+It is derived from [tt-lab](https://github.com/tenstorrent/tt-lab), chosen as the starting point because it exposes
+the whole machine: every core's firmware, the placement of weights in DRAM and the Ethernet cores are programmed
+directly, with nothing in between.
 
 A deployment is one to three pairs of 32-chip Galaxies. In a pair, one Galaxy (the maker) runs prefill and the other
 (the decoder) generates tokens:
