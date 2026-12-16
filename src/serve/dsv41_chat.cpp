@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: 2023 DeepSeek
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// The tool-calling prompt text and call format are those of chat_template.jinja and encoding/encoding.py of the
+// DeepSeek-V4.1-Flash-1214 checkpoint, which are under the MIT License (see NOTICE).
 
 #include "serve/dsv41_chat.h"
 
