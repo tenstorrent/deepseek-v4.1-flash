@@ -80,3 +80,12 @@ make.py (https://github.com/mjcraighead/make-py)
   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
+
+================================================================================
+
+Trademarks:
+
+DeepSeek, SemiAnalysis, InferenceX, AgentX, OpenAI and vLLM are trademarks of their respective
+owners. They are used in this repository only to identify the model, the benchmark, the API and
+the software it works with. No affiliation with, sponsorship by or endorsement from their owners
+is implied. All other trademarks are the property of their respective owners.

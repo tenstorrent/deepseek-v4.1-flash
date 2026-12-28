@@ -131,6 +131,13 @@ The comments use a small set of words consistently:
 - **npf**: the prefix of the in-place prefill engine's files, commands and switches.
 - **ep32**: the job runtime over 32 chips that the DeepSeek firmware is built on.
 
+## Trademarks
+
+DeepSeek, SemiAnalysis, InferenceX, AgentX, OpenAI and vLLM are trademarks of their respective owners. This repository
+uses them only to identify the model the engine runs, the benchmark it reports results on, the API its router is
+compatible with, and the router it vendors. No affiliation with, sponsorship by or endorsement from their owners is
+implied. All other trademarks are the property of their respective owners.
+
 ## Contributing
 
 This repository is published as a reference. Issues are welcome; pull requests are not accepted. See
