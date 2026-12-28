@@ -6,7 +6,7 @@ them.
 
 ## Overview
 
-This repository is one *world* in the sense of the post it accompanies (TODO(release): link to the post):
+This repository is one *world* in the sense of [the post it accompanies](https://tenstorrent.com/developers/blog/intercepting-future-more-intelligent-models):
 everything that runs at inference time for one model on one machine, from the firmware on every core to the HTTP
 endpoint, with no framework or shared runtime underneath. The post explains why we build this way: agents get the
 full expressivity of the hardware, the whole stack is regenerated for each target from a spec, and benchmarks and
