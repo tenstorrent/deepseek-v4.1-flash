@@ -152,4 +152,6 @@ This repository is published as a reference. Issues are welcome; pull requests a
 
 `router/` is a modified copy of [vLLM Router](https://github.com/vllm-project/router) 0.1.17, under its own Apache 2.0
 license in `router/LICENSE`; each changed file says so in its first line. `make.py` is under the MIT License, as its
-header and [NOTICE](NOTICE) state.
+header and [NOTICE](NOTICE) state. `src/serve/dsv41_chat.cpp` and `tools/dsv41_ref.py` hold portions that follow the
+DeepSeek-V4.1-Flash checkpoint's files, which are under the MIT License; [NOTICE](NOTICE) carries its copyright and
+text.
