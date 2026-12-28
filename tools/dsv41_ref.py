@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2023 DeepSeek
+# SPDX-License-Identifier: Apache-2.0 AND MIT
+# Some functions follow inference/model.py and inference/engram.py of the DeepSeek-V4.1-Flash-1214 checkpoint,
+# which are under the MIT License (see NOTICE).
 """CPU torch reference for DeepSeek-V4.1-Flash, built on the release's own inference/ code.
 
 The checkpoint's inference/model.py, engram.py, convert.py and generate.py are imported as they
